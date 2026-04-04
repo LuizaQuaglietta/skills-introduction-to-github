@@ -1,0 +1,223 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /**
+     * CORE PHILOSOPHY
+     * This ruleset enforces a strict Path-Based Ownership model. Security is derived from the document's
+     * location within the database hierarchy, specifically nesting all data under a user's unique ID.
+     * 
+     * DATA STRUCTURE
+     * All entity collections are subcollections of the user root: /users/{userId}/{collection}/{documentId}.
+     * This structure ensures Authorization Independence, where access decisions are made without 
+     * cross-document lookups (get() calls), maximizing performance and scalability.
+     * 
+     * KEY SECURITY DECISIONS
+     * 1. Ownership Isolation: Users can only read or write data where the {userId} in the path matches 
+     *    their authenticated UID.
+     * 2. Relational Integrity: On creation, the rules enforce that the internal 'userId' field of 
+     *    a document matches the path parameter to prevent data hijacking.
+     * 3. Immutability: The 'userId' field is made immutable upon update to maintain ownership integrity.
+     * 4. Prototyping Flexibility: While authorization is strictly enforced, the schema (fields and types) 
+     *    is not validated here, allowing for rapid front-end iteration.
+     * 
+     * DENORMALIZATION FOR AUTHORIZATION
+     * Every document stores its owner's UID in a 'userId' field. This allows the rules to verify 
+     * ownership by comparing the authenticated user's ID against both the URL path and the 
+     * document's internal data.
+     */
+
+    // --- HELPER FUNCTIONS ---
+
+    /**
+     * @description Checks if the user is authenticated.
+     */
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    /**
+     * @description Checks if the authenticated user matches the provided userId from the path.
+     */
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    /**
+     * @description Verifies if the user is the owner and the document exists. 
+     * Used for destructive operations (update/delete).
+     */
+    function isExistingOwner(userId) {
+      return isOwner(userId) && resource != null;
+    }
+
+    // --- COLLECTION RULES ---
+
+    /**
+     * @description Rules for managing user-specific tasks.
+     * @path /users/{userId}/tasks/{taskId}
+     * @allow (create) auth.uid 'user123' if path is /users/user123/... and data.userId is 'user123'
+     * @deny (list) any user trying to list another user's tasks.
+     * @principle Enforces path-based ownership and internal data consistency.
+     */
+    match /users/{userId}/tasks/{taskId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for managing personal journal entries and study notes.
+     * @path /users/{userId}/journalEntries/{journalEntryId}
+     * @allow (get) auth.uid 'userABC' if path starts with /users/userABC/
+     * @deny (update) changing the userId field to a different user.
+     * @principle Prevents unauthorized access to private thoughts and study materials.
+     */
+    match /users/{userId}/journalEntries/{journalEntryId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for financial transaction records.
+     * @path /users/{userId}/transactions/{transactionId}
+     * @allow (create) auth.uid 'user99' with any transaction data including a valid userId.
+     * @deny (delete) a transaction document that does not exist.
+     * @principle Restricts sensitive financial data to the individual owner.
+     */
+    match /users/{userId}/transactions/{transactionId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for custom financial categories (e.g., 'Groceries').
+     * @path /users/{userId}/financialCategories/{financialCategoryId}
+     * @allow (list) owner retrieving their own category list.
+     * @deny (create) providing a userId in the body that differs from the path.
+     * @principle Maintains relational integrity between categories and their owners.
+     */
+    match /users/{userId}/financialCategories/{financialCategoryId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for habit tracking related to daily water intake.
+     * @path /users/{userId}/waterIntakeRecords/{waterIntakeRecordId}
+     * @allow (update) owner modifying their daily milliliter count.
+     * @deny (get) an unauthenticated user or different user.
+     * @principle Secures personal health habit data.
+     */
+    match /users/{userId}/waterIntakeRecords/{waterIntakeRecordId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for tracking reading progress and book logs.
+     * @path /users/{userId}/readingLogEntries/{readingLogEntryId}
+     * @allow (create) any valid reading entry as long as it's within the user's path.
+     * @deny (write) if the user is not signed in.
+     * @principle Protects user's personal reading history.
+     */
+    match /users/{userId}/readingLogEntries/{readingLogEntryId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for highly sensitive health data (menstrual cycles).
+     * @path /users/{userId}/menstrualCycleEvents/{menstrualCycleEventId}
+     * @allow (create/read/write) strictly the authenticated owner of the specific path.
+     * @deny (all) any access attempt by non-owners.
+     * @principle Provides maximum isolation for sensitive health monitoring.
+     */
+    match /users/{userId}/menstrualCycleEvents/{menstrualCycleEventId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for managing dedicated work projects.
+     * @path /users/{userId}/projects/{projectId}
+     * @allow (update) changing project status if the owner matches.
+     * @deny (create) if the internal 'userId' does not match the path.
+     * @principle Ensures project management data is private to the user.
+     */
+    match /users/{userId}/projects/{projectId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for documents, notes, or external references.
+     * @path /users/{userId}/documents/{documentId}
+     * @allow (get) retrieval of a markdown or text document by its owner.
+     * @deny (update) changing the original owner ID of the document.
+     * @principle Restricts access to personal digital assets and notes.
+     */
+    match /users/{userId}/documents/{documentId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for productivity focus sessions (Pomodoro).
+     * @path /users/{userId}/pomodoroSessions/{pomodoroSessionId}
+     * @allow (list) viewing personal focus history.
+     * @deny (update) a session that the user does not own.
+     * @principle Secures productivity analytics and session logs.
+     */
+    match /users/{userId}/pomodoroSessions/{pomodoroSessionId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for recommendations and insights generated by the AI assistant.
+     * @path /users/{userId}/aiSuggestions/{aiSuggestionId}
+     * @allow (get) the user reading their personalized AI suggestions.
+     * @deny (delete) by anyone other than the intended user.
+     * @principle Ensures AI-driven insights remain private to the target user.
+     */
+    match /users/{userId}/aiSuggestions/{aiSuggestionId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.userId == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.userId == resource.data.userId;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Root user document rules.
+     * @path /users/{userId}
+     * @principle Basic self-creation and read access for user profile data.
+     */
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow create: if isOwner(userId);
+      allow update: if isExistingOwner(userId);
+      allow delete: if false; // Explicitly protect the user root from deletion via rules.
+      allow list: if false;   // Prevent listing all users in the system.
+    }
+  }
+}
